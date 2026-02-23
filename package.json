@@ -1,0 +1,32 @@
+{
+  "name": "ralph-glm5-tasks",
+  "version": "1.0.0",
+  "description": "Ralph TUI for GLM-5 task orchestration with harness engineering patterns",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "demo": "node demo.js",
+    "interactive": "node interactive-demo.js",
+    "task": "node ralph-task.js",
+    "ralph": "node ralph-task.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [
+    "ralph",
+    "tui",
+    "glm-5",
+    "ai-agent",
+    "orchestrator"
+  ],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "blessed": "^0.1.81",
+    "chalk": "^5.4.1",
+    "eslint": "^10.0.1",
+    "esprima": "^4.0.1",
+    "ora": "^8.2.0",
+    "typescript": "^5.9.3"
+  }
+}
