@@ -35,11 +35,13 @@ class RalphTaskOrchestrator {
       saveOutput: options.save !== false,
       autoFix: options.autoFix !== false,
       maxAttempts: parseInt(options.maxAttempts) || 3,
-      maxTokens: parseInt(options.maxTokens) || 10000,
+      maxTokens: parseInt(options.maxTokens) || 20000,
       interactive: options.interactive || false,
       outputDir: options.outputDir || 'outputs',
       executeSetup: options.executeSetup || false,
       dryRun: options.dryRun || false,
+      resumeFrom: parseInt(options.resumeFrom) || null,
+      resumeDir: options.resumeDir || null,
       ...options
     };
     
@@ -69,6 +71,8 @@ class RalphTaskOrchestrator {
     this.attemptHistory = [];
     this.currentAttempt = 0;
     this.subtaskResults = [];
+    this.currentSubtaskIndex = 0;
+    this.subtasks = [];
   }
 
   log(message, color = 'white') {
@@ -96,6 +100,20 @@ class RalphTaskOrchestrator {
     }
   }
 
+  /**
+   * Detect project type from task description
+   */
+  detectProjectType(description) {
+    const lower = description.toLowerCase();
+    return {
+      isReact: lower.includes('react'),
+      isTypeScript: lower.includes('typescript') || lower.includes('type script'),
+      hasThreeJS: lower.includes('three.js') || lower.includes('threejs') || lower.includes('3d'),
+      hasVue: lower.includes('vue'),
+      hasAngular: lower.includes('angular')
+    };
+  }
+
   async run() {
     console.log('\n' + '='.repeat(70));
     console.log('🚀 Ralph GLM-5 Task Orchestrator with Adaptive Validation');
@@ -108,6 +126,9 @@ class RalphTaskOrchestrator {
     this.log(`Auto-fix: ${this.options.autoFix ? 'ENABLED' : 'DISABLED'}`, 'gray');
     this.log(`Max attempts: ${this.options.maxAttempts}`, 'gray');
     this.log(`Save output: ${this.options.saveOutput ? 'YES' : 'NO'}`, 'gray');
+    if (this.options.resumeFrom) {
+      this.log(`Resuming from subtask: ${this.options.resumeFrom}`, 'yellow');
+    }
     if (this.options.executeSetup) {
       this.log(`Execute setup: ${this.options.dryRun ? 'DRY RUN' : 'YES'}`, 'gray');
       this.log(`Auto-start server: ${this.options.autoStart ? 'YES' : 'NO'}`, 'gray');
@@ -116,8 +137,14 @@ class RalphTaskOrchestrator {
     
     // Create output directory if saving
     if (this.options.saveOutput) {
-      await this.storage.createTaskDirectory(task.description);
-      this.log(`Output directory created`, 'green');
+      if (this.options.resumeDir) {
+        // Use existing directory when resuming
+        this.storage.setCurrentTaskDir(this.options.resumeDir);
+        this.log(`Resuming in directory: ${this.options.resumeDir}`, 'green');
+      } else {
+        await this.storage.createTaskDirectory(task.description);
+        this.log(`Output directory created`, 'green');
+      }
     }
     
     // Start task
@@ -160,12 +187,31 @@ class RalphTaskOrchestrator {
   }
 
   async runSplitTaskWorkflow(task) {
-    // Split task into subtasks
-    const subtasks = await this.taskSplitter.splitTask(task.description);
+    // Load state if resuming
+    let subtasks;
+    if (this.options.resumeFrom && this.options.resumeDir) {
+      const state = await this.loadState();
+      if (state) {
+        subtasks = state.subtasks;
+        this.subtaskResults = state.subtaskResults || [];
+        this.tokenUsage = state.tokenUsage || 0;
+        this.log(`✓ Loaded previous state with ${this.subtaskResults.length} completed subtasks`, 'green');
+      }
+    }
+    
+    // Split task into subtasks if not resuming
+    const isResuming = !!(this.options.resumeFrom && this.options.resumeDir);
+    if (!subtasks) {
+      subtasks = await this.taskSplitter.splitTask(task.description, { isResuming });
+    }
+    
+    this.subtasks = subtasks;
     
     this.log(`✓ Task split into ${subtasks.length} subtasks:\n`, 'green');
     subtasks.forEach((subtask, idx) => {
-      this.log(`  ${idx + 1}. ${subtask.title}`, 'cyan');
+      const status = this.subtaskResults[idx]?.success ? '✓' : 
+                     this.subtaskResults[idx] ? '✗' : '○';
+      this.log(`  ${status} ${idx + 1}. ${subtask.title}`, 'cyan');
       this.log(`     ${subtask.description.substring(0, 80)}...`, 'gray');
     });
     console.log('');
@@ -180,11 +226,17 @@ class RalphTaskOrchestrator {
       });
     }
     
-    // Execute each subtask
-    this.subtaskResults = [];
+    // Calculate starting index
+    const startIndex = this.options.resumeFrom ? this.options.resumeFrom - 1 : 0;
+    if (startIndex > 0) {
+      this.log(`Resuming from subtask ${startIndex + 1}...`, 'yellow');
+    }
     
-    for (let i = 0; i < subtasks.length; i++) {
+    // Execute each subtask
+    for (let i = startIndex; i < subtasks.length; i++) {
+      this.currentSubtaskIndex = i;
       const subtask = subtasks[i];
+      
       this.log(`\n${'='.repeat(70)}`, 'magenta');
       this.log(`SUBTASK ${i + 1}/${subtasks.length}: ${subtask.title.toUpperCase()}`, 'magenta');
       this.log(`${'='.repeat(70)}\n`, 'magenta');
@@ -214,29 +266,48 @@ class RalphTaskOrchestrator {
         this.log(`  → Planning complete (${planResponse.tokens.total} tokens)`, 'green');
         
         // Build-Verify-Fix for this subtask
-        const result = await this.runBuildVerifyFixLoop(subtaskObj);
+        const result = await this.runBuildVerifyFixLoop(subtaskObj, i + 1);
         
-        this.subtaskResults.push({
+        // Update or add result
+        const resultData = {
           id: subtask.id,
           title: subtask.title,
           code: result.code,
           files: result.files || [],
           validation: result.validation,
           success: result.validation?.passed || false
-        });
+        };
+        
+        if (i < this.subtaskResults.length) {
+          this.subtaskResults[i] = resultData;
+        } else {
+          this.subtaskResults.push(resultData);
+        }
         
         this.taskManager.completeTask(subtaskObj.id, { passed: result.validation?.passed });
         
+        // Save state after each subtask
+        await this.saveState();
+        
       } catch (error) {
         this.log(`  ✗ Subtask failed: ${error.message}`, 'red');
-        this.subtaskResults.push({
+        const resultData = {
           id: subtask.id,
           title: subtask.title,
           code: '',
           files: [],
           validation: { passed: false, errors: [error.message] },
           success: false
-        });
+        };
+        
+        if (i < this.subtaskResults.length) {
+          this.subtaskResults[i] = resultData;
+        } else {
+          this.subtaskResults.push(resultData);
+        }
+        
+        // Save state even on failure
+        await this.saveState();
       }
     }
     
@@ -266,6 +337,50 @@ class RalphTaskOrchestrator {
     
     // Print summary
     this.printSplitTaskSummary();
+  }
+  
+  async saveState() {
+    if (!this.options.saveOutput || !this.storage?.getCurrentTaskDir()) {
+      return;
+    }
+    
+    const state = {
+      taskDescription: this.taskDescription,
+      subtasks: this.subtasks,
+      subtaskResults: this.subtaskResults,
+      currentSubtaskIndex: this.currentSubtaskIndex,
+      tokenUsage: this.tokenUsage,
+      timestamp: new Date().toISOString()
+    };
+    
+    try {
+      const { writeFile } = await import('fs/promises');
+      const { join } = await import('path');
+      await writeFile(
+        join(this.storage.getCurrentTaskDir(), 'state.json'),
+        JSON.stringify(state, null, 2),
+        'utf8'
+      );
+    } catch (error) {
+      this.log(`  ⚠️  Failed to save state: ${error.message}`, 'gray');
+    }
+  }
+  
+  async loadState() {
+    if (!this.options.resumeDir) {
+      return null;
+    }
+    
+    try {
+      const { readFile } = await import('fs/promises');
+      const { join } = await import('path');
+      const statePath = join(this.options.resumeDir, 'state.json');
+      const data = await readFile(statePath, 'utf8');
+      return JSON.parse(data);
+    } catch (error) {
+      this.log(`  ⚠️  Failed to load state: ${error.message}`, 'gray');
+      return null;
+    }
   }
 
   async runPlanningPhase(task) {
@@ -301,7 +416,7 @@ class RalphTaskOrchestrator {
     };
   }
 
-  async runBuildVerifyFixLoop(task) {
+  async runBuildVerifyFixLoop(task, subtaskIndex = null) {
     this.log('\n[BUILD] Starting Build-Verify-Fix loop...', 'yellow');
     
     let currentCode = null;
@@ -312,11 +427,17 @@ class RalphTaskOrchestrator {
       this.currentAttempt = attempt;
       this.log(`\n--- Attempt ${attempt}/${this.options.maxAttempts} ---`, 'cyan');
       
+      // Detect project type from task description
+      const projectType = this.detectProjectType(task.description);
+      if (attempt === 1 && projectType.isTypeScript) {
+        this.log(`Detected TypeScript project (React: ${projectType.isReact}, Three.js: ${projectType.hasThreeJS})`, 'cyan');
+      }
+      
       // Get implementation from GLM-5 (or fix if not first attempt)
       let response;
       if (attempt === 1) {
         this.log('Generating initial implementation...', 'gray');
-        const buildPrompt = this.buildBuildPrompt(task, task.description);
+        const buildPrompt = this.buildBuildPrompt(task, task.description, projectType);
         response = await this.glm5Client.generateCompletion(buildPrompt, { phase: 'build' });
       } else {
         this.log('Requesting fix from GLM-5...', 'gray');
@@ -391,6 +512,10 @@ class RalphTaskOrchestrator {
       
       // Save this version
       if (this.options.saveOutput) {
+        const versionTag = subtaskIndex !== null 
+          ? `${subtaskIndex}.${attempt}` 
+          : (attempt > 1 ? attempt : null);
+        
         await this.storage.saveBuild({
           implementation: currentCode,
           codeFiles: validationResult.extractedCode,
@@ -398,9 +523,10 @@ class RalphTaskOrchestrator {
             passed: validationResult.passed,
             errors: validationResult.errors,
             warnings: validationResult.warnings,
-            attempt
+            attempt,
+            subtaskIndex
           }
-        }, attempt > 1 ? attempt : null);
+        }, versionTag);
         
         await this.storage.saveValidationHistory({
           attempt,
@@ -639,9 +765,85 @@ Please analyze this task and create a plan. Consider:
 Provide your analysis in a structured format.`;
   }
 
-  buildBuildPrompt(task, description) {
+  async buildBuildPrompt(task, description, projectType = {}) {
+    const isReact = task.description.toLowerCase().includes('react');
+    const isTypeScript = task.description.toLowerCase().includes('typescript') || 
+                         task.description.toLowerCase().includes('type script');
+    const isThreeJS = task.description.toLowerCase().includes('three.js') || 
+                      task.description.toLowerCase().includes('threejs') ||
+                      task.description.toLowerCase().includes('3d');
+    
+    let languageInstruction = '';
+    let fileExtension = '';
+    
+    if (isTypeScript) {
+      languageInstruction = `
+**CRITICAL: Use TypeScript ONLY - NO JavaScript files allowed!**
+
+File Extension Rules:
+- React components (JSX): MUST use .tsx extension (e.g., App.tsx, components/Earth.tsx)
+- TypeScript utilities/hooks: MUST use .ts extension (e.g., utils.ts, types.ts)
+- NEVER generate .js or .jsx files - these will cause build failures
+- NEVER mix .ts and .js files with the same name
+
+Setup the project backbone FIRST:
+1. Create src/main.tsx - React entry point
+2. Create src/App.tsx - Main app component  
+3. Then create child components`;
+      fileExtension = 'tsx';
+    } else {
+      languageInstruction = `
+Use consistent file extensions throughout.
+React components should use .jsx extension.
+Never mix different file extensions for the same component.`;
+      fileExtension = 'jsx';
+    }
+
+    // Add context when resuming
+    let resumeContext = '';
+    if (this.options.resumeDir && this.storage?.manifest) {
+      const activeFiles = this.storage.manifest.getActiveFiles();
+      const deletedFiles = this.storage.manifest.getDeletedFiles().slice(-5);
+      
+      if (activeFiles.length > 0) {
+        resumeContext = `
+
+========================================
+📁 EXISTING PROJECT CONTEXT (Resuming)
+========================================
+
+Active Files (${activeFiles.length}):
+${activeFiles.map(f => `- ${f}`).join('\n')}
+
+${deletedFiles.length > 0 ? `Recently Deleted Files:
+${deletedFiles.map(d => `- ${d.filepath} (${d.reason})`).join('\n')}
+
+` : ''}You can:
+- Modify existing files (provide full updated content)
+- Delete files: "DELETE: src/OldFile.tsx (reason)"
+- Add new files
+- Refactor/reorganize structure
+
+========================================
+`;
+      }
+    }
+
     return `Task: ${task.title}
 Description: ${task.description}
+
+${languageInstruction}
+
+Project Type: ${isReact ? 'React' : 'Vanilla'} ${isThreeJS ? '+ Three.js' : ''} ${isTypeScript ? '+ TypeScript' : ''}
+
+CRITICAL - DO NOT GENERATE:
+- index.html (will be auto-generated with correct paths)
+- package.json (will be auto-generated with correct dependencies)
+- vite.config.${fileExtension === 'tsx' ? 'ts' : 'js'} (will be auto-generated)
+- tsconfig.json (will be auto-generated)
+
+ONLY generate source files in src/ directory!
+${resumeContext}
 
 Please implement the solution. Provide complete, working code in markdown code blocks.
 Make sure to:
@@ -649,10 +851,17 @@ Make sure to:
 2. Provide complete implementation
 3. Follow best practices
 4. Include comments explaining key parts
+5. Use consistent file naming (ALL files must be ${fileExtension} extension)
+6. CRITICAL: Do NOT generate index.html, package.json, or config files - only source files!
 
 Output your code with clear file names in comments, e.g.:
-\`\`\`javascript
-// File: App.js
+\`\`\`typescript
+// File: src/App.${fileExtension}
+[code here]
+\`\`\`
+
+\`\`\`typescript
+// File: src/components/Earth.${fileExtension}
 [code here]
 \`\`\``;
   }
@@ -739,7 +948,7 @@ const { values, positionals } = parseArgs({
     'auto-fix': { type: 'boolean', default: true },
     'no-auto-fix': { type: 'boolean' },
     'max-attempts': { type: 'string', default: '3' },
-    'max-tokens': { type: 'string', default: '10000' },
+    'max-tokens': { type: 'string', default: '20000' },
     'save': { type: 'boolean', default: true },
     'no-save': { type: 'boolean' },
     'interactive': { type: 'boolean', default: false },
@@ -747,6 +956,8 @@ const { values, positionals } = parseArgs({
     'execute': { type: 'boolean', default: false },
     'dry-run': { type: 'boolean', default: false },
     'no-start': { type: 'boolean', default: false },
+    'resume-from': { type: 'string' },
+    'resume-dir': { type: 'string' },
     'help': { type: 'boolean', short: 'h' }
   },
   strict: true,
@@ -763,7 +974,9 @@ const options = {
   outputDir: values['output-dir'],
   executeSetup: values['execute'],
   dryRun: values['dry-run'],
-  autoStart: values['no-start'] ? false : true
+  autoStart: values['no-start'] ? false : true,
+  resumeFrom: values['resume-from'],
+  resumeDir: values['resume-dir']
 };
 
 // Show help
@@ -785,6 +998,8 @@ Options:
   --execute               Execute setup instructions from README
   --dry-run               Show commands without executing (with --execute)
   --no-start              Don't auto-start dev server (with --execute)
+  --resume-from N         Resume from subtask N (requires --resume-dir)
+  --resume-dir PATH       Path to previous output directory to resume from
   -h, --help              Show this help
 
 Features:
@@ -792,23 +1007,47 @@ Features:
   ✓ Adaptive validation - Multiple validation strategies
   ✓ Auto-fix loop - Automatically fixes validation errors
   ✓ Context management - Manages token budget and context window
+  ✓ Resume capability - Continue from failed subtasks
 
 Examples:
+  # Basic usage
   node ralph-task.js "Create a React component"
   node ralph-task.js "Build API endpoint" --max-attempts 5
   node ralph-task.js "Fix bug" --no-auto-fix
   node ralph-task.js "Refactor code" --interactive
+  
+  # Auto-setup (run the generated project)
   node ralph-task.js "Create app" --execute          # Full auto-setup + dev server
   node ralph-task.js "Create app" --execute --dry-run # Preview setup
   node ralph-task.js "Create app" --execute --no-start # Setup without starting
+  
+  # Resume from a failed subtask
+  node ralph-task.js "Create a Three.js planet app" \\
+    --resume-from 2 \\
+    --resume-dir outputs/2026-02-23T10-59-41_create-a-threejs-and-react-animation-of-a-planet-w
 
 Task Splitting:
   Complex tasks are automatically split into smaller subtasks to avoid
   token limits. Each subtask is processed independently and results are
   merged at the end. This is especially useful for tasks with multiple
   features like "Create a Three.js app with React and animations".
+  
+  State is saved after each subtask, allowing you to resume if one fails.
+  Use --resume-from N to restart from a specific subtask number.
 `);
   process.exit(0);
+}
+
+// Validate resume options
+if (options.resumeFrom && !options.resumeDir) {
+  console.error('\n✗ Error: --resume-from requires --resume-dir');
+  console.error('   Usage: node ralph-task.js "task" --resume-from 2 --resume-dir outputs/...');
+  process.exit(1);
+}
+
+if (options.resumeDir && !options.resumeFrom) {
+  console.log('\n⚠️  Warning: --resume-dir specified without --resume-from');
+  console.log('   Will check for existing state and resume from last completed subtask.');
 }
 
 const taskDescription = positionals.join(' ');

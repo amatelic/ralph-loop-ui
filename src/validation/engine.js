@@ -5,6 +5,10 @@
 
 import { parse as parseJS } from 'esprima';
 import { ESLint } from 'eslint';
+import { spawn } from 'child_process';
+import { promises as fs } from 'fs';
+import { join } from 'path';
+import { BrowserRuntimeValidator } from './browser-runtime.js';
 
 export class ValidationEngine {
   constructor(options = {}) {
@@ -38,15 +42,92 @@ export class ValidationEngine {
 
   /**
    * Select best validation strategy based on task analysis
+   * Uses AI to determine what validations to run
    */
-  selectStrategy(taskDescription, code) {
+  async selectStrategy(taskDescription, code, glm5Client = null) {
+    // First try AI-based strategy selection if client available
+    if (glm5Client) {
+      try {
+        const aiStrategy = await this.getAIStrategy(taskDescription, code, glm5Client);
+        if (aiStrategy && aiStrategy.strategies && aiStrategy.strategies.length > 0) {
+          return aiStrategy.strategies;
+        }
+      } catch (error) {
+        console.warn(`AI strategy selection failed: ${error.message}`);
+      }
+    }
+    
+    // Fallback to rule-based detection
+    return this.fallbackSelectStrategy(taskDescription, code);
+  }
+
+  /**
+   * Use AI to determine validation strategy
+   */
+  async getAIStrategy(taskDescription, code, glm5Client) {
+    const prompt = `Analyze this task and code to determine what validations should be run.
+
+Task: "${taskDescription}"
+
+Code Preview (first 500 chars):
+${code.substring(0, 500)}
+
+Available validation strategies:
+- syntax: Check for syntax errors
+- imports: Validate import statements and dependencies  
+- jsx: Check JSX/React specific issues
+- consistency: Check file extension consistency (no mixing .js/.ts)
+- build: Run npm install and npm run build
+- static: Static code analysis
+
+Return ONLY a JSON object:
+{
+  "strategies": ["syntax", "consistency", "build"],
+  "reasoning": "Brief explanation of why these validations are needed",
+  "criticalChecks": ["Must validate TypeScript files don't mix with JS", "Must run build validation"]
+}`;
+
+    try {
+      const response = await glm5Client.generateCompletion(prompt, {
+        phase: 'validate-strategy',
+        maxTokens: 500
+      });
+      
+      if (response.success) {
+        const jsonMatch = response.content.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          return JSON.parse(jsonMatch[0]);
+        }
+      }
+    } catch (error) {
+      console.warn(`AI validation strategy failed: ${error.message}`);
+    }
+    
+    return null;
+  }
+
+  /**
+   * Fallback strategy selection using regex patterns
+   */
+  fallbackSelectStrategy(taskDescription, code) {
     const lower = taskDescription.toLowerCase();
     const hasReact = lower.includes('react') || lower.includes('jsx');
     const hasThree = lower.includes('three') || lower.includes('three.js') || lower.includes('3d');
     const hasCSS = lower.includes('css') || lower.includes('style');
     const hasAPI = lower.includes('api') || lower.includes('backend') || lower.includes('server');
+    const isTypeScript = lower.includes('typescript') || lower.includes('type script');
     
-    const strategies = ['syntax']; // Always check syntax
+    const strategies = ['syntax', 'consistency']; // Always check syntax and file consistency
+    
+    // For TypeScript projects, add build validation
+    if (isTypeScript || hasReact) {
+      strategies.push('build');
+    }
+    
+    // For React/TypeScript projects, add runtime browser validation
+    if (hasReact || isTypeScript) {
+      strategies.push('runtime');
+    }
     
     if (hasReact || code.includes('import') || code.includes('require')) {
       strategies.push('imports');
@@ -71,9 +152,12 @@ export class ValidationEngine {
 
   /**
    * Run all selected validations
+   * Now supports AI-based strategy selection
    */
-  async validate(code, taskDescription, context = {}) {
-    const strategies = this.selectStrategy(taskDescription, code);
+  async validate(code, taskDescription, context = {}, glm5Client = null) {
+    // Use AI-based strategy selection if client available
+    const strategies = await this.selectStrategy(taskDescription, code, glm5Client);
+    
     const results = {
       passed: true,
       strategies: {},
@@ -117,6 +201,7 @@ export class ValidationEngine {
 
   /**
    * Extract code blocks from markdown
+   * Improved: Better file path extraction and automatic directory organization
    */
   extractCodeBlocks(text) {
     const blocks = [];
@@ -136,10 +221,52 @@ export class ValidationEngine {
       else if (lang === 'html') ext = 'html';
       else if (lang === 'json') ext = 'json';
       
-      // Try to extract filename from comments
-      const filenameMatch = code.match(/\/\/\s*File:\s*(.+)/i) || 
-                           code.match(/\/\*\s*File:\s*(.+?)\*\//i);
-      const filename = filenameMatch ? filenameMatch[1].trim() : `code.${ext}`;
+      // Try to extract filename from various patterns
+      let filename = null;
+      
+      // Pattern 1: // File: path/to/file.ts
+      const fileMatch1 = code.match(/\/\/\s*File:\s*(.+)/i);
+      if (fileMatch1) filename = fileMatch1[1].trim();
+      
+      // Pattern 2: /* File: path/to/file.ts */
+      if (!filename) {
+        const fileMatch2 = code.match(/\/\*\s*File:\s*(.+?)\*\//i);
+        if (fileMatch2) filename = fileMatch2[1].trim();
+      }
+      
+      // Pattern 3: // src/components/File.tsx
+      if (!filename) {
+        const fileMatch3 = code.match(/\/\/\s*(src\/.+\.(tsx?|jsx?|css))\s*$/im);
+        if (fileMatch3) filename = fileMatch3[1].trim();
+      }
+      
+      // Pattern 4: Parse from code structure
+      if (!filename) {
+        filename = this.inferFilenameFromCode(code, ext);
+      }
+      
+      // Clean up filename
+      if (filename) {
+        // Remove leading slashes
+        filename = filename.replace(/^\/+/, '');
+        
+        // Ensure it has proper extension
+        if (!filename.match(/\.(tsx?|jsx?|css|html|json)$/)) {
+          filename = `${filename}.${ext}`;
+        }
+        
+        // Organize TypeScript/JavaScript source files into src/ directory
+        // Don't move config files (vite.config.ts, etc.) or root files
+        const isConfigFile = filename.match(/\.(config|rc)\./);
+        const isRootFile = filename.match(/^(package\.json|tsconfig|README|index\.html|\.gitignore)$/i);
+        const isSourceFile = filename.match(/\.(tsx?|jsx?)$/) && !isConfigFile && !isRootFile;
+        
+        if (isSourceFile && !filename.startsWith('src/')) {
+          filename = `src/${filename}`;
+        }
+      } else {
+        filename = `code.${ext}`;
+      }
       
       blocks.push({
         language: lang,
@@ -151,6 +278,39 @@ export class ValidationEngine {
     }
 
     return blocks;
+  }
+  
+  /**
+   * Infer filename from code content and structure
+   */
+  inferFilenameFromCode(code, ext) {
+    // Check for React component
+    const componentMatch = code.match(/(?:export\s+(?:default\s+)?)?(?:function|class|const)\s+(\w+)/);
+    if (componentMatch) {
+      const name = componentMatch[1];
+      
+      // Skip generic names
+      if (['App', 'Main', 'Index'].includes(name)) {
+        return `src/${name}.${ext}`;
+      }
+      
+      // Check if it's a component (has JSX or returns JSX)
+      if (code.includes('return') && (code.includes('<') || code.includes('jsx'))) {
+        return `src/components/${name}.${ext}`;
+      }
+      
+      // Check if it's a utility/hook
+      if (code.includes('export') && !code.includes('return')) {
+        if (name.startsWith('use')) {
+          return `src/hooks/${name}.${ext}`;
+        }
+        return `src/utils/${name}.${ext}`;
+      }
+      
+      return `src/${name}.${ext}`;
+    }
+    
+    return null;
   }
 
   /**
@@ -168,6 +328,19 @@ export class ValidationEngine {
         return this.validateStatic(codeBlocks);
       case 'dry-run':
         return this.validateDryRun(codeBlocks);
+      case 'consistency':
+        return this.validateFileConsistency(codeBlocks);
+      case 'build':
+        if (context.codeDir) {
+          return this.validateBuild(context.codeDir, context.projectType);
+        }
+        return { passed: true, errors: [], warnings: [] };
+      case 'runtime':
+        if (context.codeDir) {
+          const runtimeValidator = new BrowserRuntimeValidator();
+          return await runtimeValidator.validate(context.codeDir, context.projectType);
+        }
+        return { passed: true, errors: [], warnings: [] };
       default:
         return { passed: true, errors: [], warnings: [] };
     }
@@ -391,6 +564,250 @@ export class ValidationEngine {
     }
     
     return lines.join('\n');
+  }
+
+  /**
+   * Validate file extension consistency
+   * Ensures no mixing of .js/.jsx with .ts/.tsx
+   */
+  validateFileConsistency(codeBlocks) {
+    const errors = [];
+    const warnings = [];
+    
+    // Group files by base name (without extension)
+    const fileGroups = new Map();
+    
+    for (const block of codeBlocks) {
+      const filename = block.filename || '';
+      if (!filename) continue;
+      
+      // Extract base name without extension
+      const baseName = filename.replace(/\.(tsx?|jsx?|css|html|json)$/, '');
+      
+      if (!fileGroups.has(baseName)) {
+        fileGroups.set(baseName, []);
+      }
+      fileGroups.get(baseName).push({
+        filename,
+        extension: filename.match(/\.(tsx?|jsx?|css|html|json)$/)[0] || ''
+      });
+    }
+    
+    // Check for duplicate base names with different extensions
+    for (const [baseName, files] of fileGroups) {
+      if (files.length > 1) {
+        const extensions = files.map(f => f.extension);
+        
+        // Check for .js + .ts or .jsx + .tsx mixing
+        const hasJs = extensions.some(ext => ext === '.js');
+        const hasTs = extensions.some(ext => ext === '.ts');
+        const hasJsx = extensions.some(ext => ext === '.jsx');
+        const hasTsx = extensions.some(ext => ext === '.tsx');
+        
+        if ((hasJs && hasTs) || (hasJsx && hasTsx) || (hasJs && hasTsx) || (hasJsx && hasTs)) {
+          errors.push({
+            file: baseName,
+            line: 0,
+            message: `Mixed file extensions: ${files.map(f => f.filename).join(', ')}. Use only ONE extension type (.ts/.tsx or .js/.jsx).`,
+            type: 'consistency'
+          });
+        }
+        
+        // Check for duplicate component names with same base
+        if (files.length > 1 && !baseName.includes('/')) {
+          warnings.push({
+            file: baseName,
+            message: `Multiple files with same base name: ${files.map(f => f.filename).join(', ')}`
+          });
+        }
+      }
+    }
+    
+    // Check for React components not using .tsx
+    const reactComponents = codeBlocks.filter(block => {
+      const code = block.code || '';
+      const hasJsx = code.includes('return') && (code.includes('<') || code.includes('jsx'));
+      const hasReact = code.includes('import React') || code.includes('from "react"') || code.includes("from 'react'");
+      return hasJsx && hasReact;
+    });
+    
+    for (const component of reactComponents) {
+      const filename = component.filename || '';
+      if (filename.endsWith('.js') || filename.endsWith('.jsx')) {
+        warnings.push({
+          file: filename,
+          message: `React component should use .tsx extension for TypeScript projects. Consider renaming to ${filename.replace(/\.jsx?$/, '.tsx')}`
+        });
+      }
+    }
+    
+    return {
+      passed: errors.length === 0,
+      errors,
+      warnings
+    };
+  }
+
+  /**
+   * Validate project can be built
+   * Runs npm install and npm run build
+   */
+  async validateBuild(codeDir, projectType = {}) {
+    const errors = [];
+    const warnings = [];
+    
+    console.log(`[VALIDATION] Running build validation in ${codeDir}...`);
+    
+    try {
+      // Check if package.json exists
+      const packageJsonPath = join(codeDir, 'package.json');
+      try {
+        await fs.access(packageJsonPath);
+      } catch {
+        errors.push({
+          file: 'package.json',
+          line: 0,
+          message: 'package.json not found. Project cannot be built without dependencies.',
+          type: 'build'
+        });
+        return { passed: false, errors, warnings };
+      }
+      
+      // Run npm install
+      console.log(`  → Running npm install...`);
+      const installResult = await this.runNpmCommand('install', codeDir);
+      
+      if (!installResult.success) {
+        errors.push({
+          file: 'package.json',
+          line: 0,
+          message: `npm install failed: ${installResult.error}`,
+          type: 'build'
+        });
+        return { passed: false, errors, warnings };
+      }
+      
+      console.log(`  ✓ npm install completed`);
+      
+      // Run npm run build
+      console.log(`  → Running npm run build...`);
+      const buildResult = await this.runNpmCommand('run', codeDir, ['build']);
+      
+      if (!buildResult.success) {
+        errors.push({
+          file: 'build',
+          line: 0,
+          message: `Build failed: ${buildResult.error}`,
+          type: 'build'
+        });
+        return { passed: false, errors, warnings };
+      }
+      
+      console.log(`  ✓ Build completed successfully`);
+      
+    } catch (error) {
+      errors.push({
+        file: 'build',
+        line: 0,
+        message: `Build validation error: ${error.message}`,
+        type: 'build'
+      });
+      return { passed: false, errors, warnings };
+    }
+    
+    return {
+      passed: errors.length === 0,
+      errors,
+      warnings
+    };
+  }
+
+  /**
+   * Run npm command and capture output
+   */
+  async runNpmCommand(command, cwd, args = []) {
+    return new Promise((resolve) => {
+      const timeout = 120000; // 2 minute timeout
+      
+      const child = spawn('npm', [command, ...args], {
+        cwd,
+        shell: true,
+        timeout
+      });
+      
+      let stdout = '';
+      let stderr = '';
+      
+      child.stdout.on('data', (data) => {
+        stdout += data.toString();
+      });
+      
+      child.stderr.on('data', (data) => {
+        stderr += data.toString();
+      });
+      
+      child.on('close', (code) => {
+        const success = code === 0;
+        
+        if (!success && stderr) {
+          // Extract meaningful error
+          const errorLines = stderr.split('\n').filter(line => 
+            line.includes('error') || 
+            line.includes('Error') || 
+            line.includes('Cannot find module') ||
+            line.includes('SyntaxError')
+          );
+          
+          resolve({
+            success: false,
+            error: errorLines.slice(0, 3).join('; ') || stderr.substring(0, 200),
+            output: stdout
+          });
+        } else {
+          resolve({ success, output: stdout });
+        }
+      });
+      
+      child.on('error', (error) => {
+        resolve({
+          success: false,
+          error: error.message
+        });
+      });
+    });
+  }
+
+  /**
+   * Run full validation including build check
+   */
+  async validateWithBuild(code, taskDescription, context = {}) {
+    // First run standard validation
+    const results = await this.validate(code, taskDescription, context);
+    
+    // If standard validation passed and we have a code directory, run build validation
+    if (results.passed && context.codeDir) {
+      console.log(`[VALIDATION] Running build validation...`);
+      const buildResults = await this.validateBuild(context.codeDir, context.projectType);
+      
+      // Merge build results
+      if (!buildResults.passed) {
+        results.passed = false;
+        results.errors.push(...buildResults.errors);
+      }
+      results.warnings.push(...buildResults.warnings);
+      results.strategies.build = buildResults;
+    }
+    
+    // Check file consistency
+    const consistencyResults = this.validateFileConsistency(results.extractedCode);
+    if (!consistencyResults.passed) {
+      results.passed = false;
+      results.errors.push(...consistencyResults.errors);
+    }
+    results.warnings.push(...consistencyResults.warnings);
+    results.strategies.consistency = consistencyResults;
+    
+    return results;
   }
 }
 

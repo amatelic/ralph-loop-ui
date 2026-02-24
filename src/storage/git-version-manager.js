@@ -28,10 +28,10 @@ export class GitVersionManager {
       await this.execGit(['config', 'user.email', 'ralph@localhost']);
       await this.execGit(['config', 'user.name', 'Ralph GLM-5']);
       
-      // Create .gitignore
+      // Create .gitignore - exclude metadata and build artifacts
       await writeFile(
         join(this.buildDir, '.gitignore'),
-        'node_modules/\ndist/\n*.log\n.env\n.DS_Store\n',
+        'node_modules/\ndist/\n*.log\n.env\n.DS_Store\nversions.json\n\n# TypeScript compiled output\n*.js.map\n*.d.ts\n!src/**/*.d.ts\n',
         'utf8'
       );
       
@@ -44,13 +44,21 @@ export class GitVersionManager {
 
   /**
    * Create a new version commit
+   * @param {string|number} versionNum - Version number for tracking
+   * @param {string} message - Commit message (should include tag name prefix)
+   * @param {string} tagName - Optional explicit tag name (extracted from message if not provided)
    */
-  async createVersion(versionNum, message = null) {
+  async createVersion(versionNum, message = null, tagName = null) {
     if (!this.isGitRepo) {
       await this.init();
     }
 
     const commitMessage = message || `Version ${versionNum}: Auto-generated`;
+    
+    // Extract tag name from message if not provided (format: "tagname: rest of message")
+    const finalTagName = tagName || (commitMessage.includes(':') 
+      ? commitMessage.split(':')[0] 
+      : `v${versionNum}`);
     
     try {
       // Add all files
@@ -59,16 +67,16 @@ export class GitVersionManager {
       // Commit
       await this.execGit(['commit', '-m', commitMessage]);
       
-      // Create tag
-      await this.execGit(['tag', '-a', `v${versionNum}`, '-m', `Version ${versionNum}`]);
+      // Create tag (use the provided/extracted tag name)
+      await this.execGit(['tag', '-a', finalTagName, '-m', `Version ${versionNum}`]);
       
       console.log(`  ✓ Committed: ${commitMessage}`);
-      console.log(`  → Tagged: v${versionNum}`);
+      console.log(`  → Tagged: ${finalTagName}`);
       
       return {
         success: true,
         version: versionNum,
-        tag: `v${versionNum}`,
+        tag: finalTagName,
         message: commitMessage
       };
     } catch (error) {
@@ -76,6 +84,26 @@ export class GitVersionManager {
       if (error.message.includes('nothing to commit')) {
         console.log('  → No changes to commit');
         return { success: true, skipped: true };
+      }
+      
+      // If tag already exists, try to delete and recreate
+      if (error.message.includes('already exists')) {
+        try {
+          console.log(`  → Tag ${finalTagName} exists, updating...`);
+          await this.execGit(['tag', '-d', finalTagName]);
+          await this.execGit(['tag', '-a', finalTagName, '-m', `Version ${versionNum}`]);
+          console.log(`  ✓ Committed: ${commitMessage}`);
+          console.log(`  → Tagged: ${finalTagName}`);
+          return {
+            success: true,
+            version: versionNum,
+            tag: finalTagName,
+            message: commitMessage
+          };
+        } catch (tagError) {
+          console.error(`  ✗ Git tag update failed: ${tagError.message}`);
+          return { success: false, error: tagError.message };
+        }
       }
       
       console.error(`  ✗ Git commit failed: ${error.message}`);
