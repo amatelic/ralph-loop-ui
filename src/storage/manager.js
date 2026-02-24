@@ -685,12 +685,16 @@ export class StorageManager {
   /**
    * Set current task directory (for resuming)
    */
-  setCurrentTaskDir(dir) {
+  async setCurrentTaskDir(dir) {
     this.currentTaskDir = dir;
     
     // Reinitialize git manager for the resumed directory
     const codeDir = join(dir, 'build', 'code');
     this.gitManager = new GitVersionManager(codeDir);
+    
+    // Load manifest if exists (for resuming)
+    this.manifest = new FileManifest(codeDir);
+    await this.manifest.load();
   }
 
   /**

@@ -34,7 +34,7 @@ class RalphTaskOrchestrator {
     this.options = {
       saveOutput: options.save !== false,
       autoFix: options.autoFix !== false,
-      maxAttempts: parseInt(options.maxAttempts) || 3,
+      maxAttempts: parseInt(options.maxAttempts) || 5,
       maxTokens: parseInt(options.maxTokens) || 20000,
       interactive: options.interactive || false,
       outputDir: options.outputDir || 'outputs',
@@ -139,7 +139,7 @@ class RalphTaskOrchestrator {
     if (this.options.saveOutput) {
       if (this.options.resumeDir) {
         // Use existing directory when resuming
-        this.storage.setCurrentTaskDir(this.options.resumeDir);
+        await this.storage.setCurrentTaskDir(this.options.resumeDir);
         this.log(`Resuming in directory: ${this.options.resumeDir}`, 'green');
       } else {
         await this.storage.createTaskDirectory(task.description);
@@ -437,7 +437,7 @@ class RalphTaskOrchestrator {
       let response;
       if (attempt === 1) {
         this.log('Generating initial implementation...', 'gray');
-        const buildPrompt = this.buildBuildPrompt(task, task.description, projectType);
+        const buildPrompt = await this.buildBuildPrompt(task, task.description, projectType);
         response = await this.glm5Client.generateCompletion(buildPrompt, { phase: 'build' });
       } else {
         this.log('Requesting fix from GLM-5...', 'gray');
