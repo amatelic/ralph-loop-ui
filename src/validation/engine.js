@@ -183,16 +183,45 @@ Return ONLY a JSON object:
     }
 
     for (const strategy of strategies) {
-      const strategyResult = await this.runStrategy(strategy, codeBlocks, context);
-      results.strategies[strategy] = strategyResult;
-      
-      if (!strategyResult.passed) {
+      try {
+        const strategyResult = await this.runStrategy(strategy, codeBlocks, context);
+        
+        // Defensive: ensure strategyResult has required properties
+        const safeResult = {
+          passed: strategyResult?.passed ?? true,
+          errors: strategyResult?.errors || [],
+          warnings: strategyResult?.warnings || []
+        };
+        
+        results.strategies[strategy] = safeResult;
+        
+        if (!safeResult.passed) {
+          results.passed = false;
+          results.errors.push(...safeResult.errors);
+        }
+        
+        if (safeResult.warnings.length > 0) {
+          results.warnings.push(...safeResult.warnings);
+        }
+      } catch (error) {
+        console.error(`[VALIDATION ERROR] Strategy '${strategy}' failed:`, error.message);
         results.passed = false;
-        results.errors.push(...strategyResult.errors);
-      }
-      
-      if (strategyResult.warnings) {
-        results.warnings.push(...strategyResult.warnings);
+        results.errors.push({
+          file: 'validation',
+          line: 0,
+          message: `Validation strategy '${strategy}' failed: ${error.message}`,
+          type: 'validation'
+        });
+        results.strategies[strategy] = {
+          passed: false,
+          errors: [{
+            file: 'validation',
+            line: 0,
+            message: `Strategy failed: ${error.message}`,
+            type: 'validation'
+          }],
+          warnings: []
+        };
       }
     }
 

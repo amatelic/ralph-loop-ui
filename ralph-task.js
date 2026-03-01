@@ -8,6 +8,7 @@
  *   node ralph-task.js "Your task" --auto-fix --max-attempts 5
  *   node ralph-task.js "Your task" --no-save
  *   node ralph-task.js "Your task" --interactive
+ *   node ralph-task.js "Your task" --verbose
  */
 
 import './src/config/env.js';
@@ -25,7 +26,11 @@ import {
 } from './src/harness/middleware.js';
 import { harnessConfig, TaskStatus } from './src/harness/config.js';
 import { parseArgs } from 'util';
+import { join } from 'path';
 import { CommandExecutor } from './src/executor/command-executor.js';
+import { ErrorHistoryLogger } from './src/logging/error-logger.js';
+import { InteractiveModeManager } from './src/interactive/manager.js';
+import { ProgressGenerator } from './src/progress/generator.js';
 
 class RalphTaskOrchestrator {
   constructor(taskDescription, options = {}) {
@@ -37,6 +42,7 @@ class RalphTaskOrchestrator {
       maxAttempts: parseInt(options.maxAttempts) || 5,
       maxTokens: parseInt(options.maxTokens) || 20000,
       interactive: options.interactive || false,
+      verbose: options.verbose || false,
       outputDir: options.outputDir || 'outputs',
       executeSetup: options.executeSetup || false,
       dryRun: options.dryRun || false,
@@ -65,6 +71,11 @@ class RalphTaskOrchestrator {
     this.timeBudgetMiddleware = new TimeBudgetMiddleware(this.startTime);
     this.metricsCollector = new MetricsCollector();
     this.taskSplitter = new TaskSplitter(this.glm5Client);
+    this.errorLogger = null; // Will be initialized when storage is ready
+    
+    // Initialize interactive mode and progress tracking
+    this.interactiveManager = new InteractiveModeManager(this);
+    this.progressGenerator = null; // Will be initialized when storage is ready
     
     this.logs = [];
     this.tokenUsage = 0;
@@ -101,17 +112,116 @@ class RalphTaskOrchestrator {
   }
 
   /**
-   * Detect project type from task description
+   * Debug logging (only in verbose mode)
+   */
+  debug(label, data) {
+    if (!this.options.verbose) return;
+    
+    console.log('\n[DEBUG] ' + '='.repeat(60));
+    console.log(`[DEBUG] ${label}`);
+    console.log('[DEBUG] ' + '-'.repeat(60));
+    
+    if (typeof data === 'object') {
+      console.log(JSON.stringify(data, null, 2));
+    } else {
+      console.log(data);
+    }
+    
+    console.log('[DEBUG] ' + '='.repeat(60) + '\n');
+  }
+
+  /**
+   * Detect project type and language from task description
    */
   detectProjectType(description) {
     const lower = description.toLowerCase();
-    return {
+    
+    // Language detection
+    const languages = {
+      isGo: /\bgo\b|golang|\b\.go\b/i.test(description),
+      isSwift: /\bswift\b|\b\.swift\b/i.test(description),
+      isJavaScript: /\bjavascript\b|\bjs\b/i.test(description),
+      isTypeScript: /\btypescript\b|\bts\b|\.tsx?\b/i.test(description),
+    };
+    
+    // Framework detection
+    const frameworks = {
       isReact: lower.includes('react'),
       isTypeScript: lower.includes('typescript') || lower.includes('type script'),
       hasThreeJS: lower.includes('three.js') || lower.includes('threejs') || lower.includes('3d'),
       hasVue: lower.includes('vue'),
-      hasAngular: lower.includes('angular')
+      hasAngular: lower.includes('angular'),
     };
+    
+    return {
+      ...languages,
+      ...frameworks,
+      primaryLanguage: this.determinePrimaryLanguage(languages),
+    };
+  }
+
+  /**
+   * Determine primary language for tooling recommendations
+   */
+  determinePrimaryLanguage(languages) {
+    if (languages.isGo) return 'go';
+    if (languages.isSwift) return 'swift';
+    if (languages.isTypeScript) return 'typescript';
+    if (languages.isJavaScript) return 'javascript';
+    return null;
+  }
+
+  /**
+   * Load tool recommendations for detected language
+   */
+  loadToolGuide(language) {
+    if (!language) return null;
+    
+    const guides = {
+      go: `Recommended Go Tools:
+- golangci-lint (comprehensive linting)
+- go vet (static analysis)
+- go test (testing)
+- testify (assertions)
+- gofmt (formatting)
+
+Configuration: Create .golangci.yml for production projects.`,
+      swift: `Recommended Swift Tools:
+- SwiftLint (linting)
+- SwiftFormat (formatting)
+- XCTest (testing)
+- Swift Package Manager
+
+Configuration: Add .swiftlint.yml and .swiftformat files.`,
+      typescript: `Recommended TypeScript Tools (as configured):
+- ESLint + @typescript-eslint (linting)
+- TypeScript compiler (type checking)
+- Vitest (testing)
+- Knip (unused code detection)
+
+Configuration: Create eslint.config.js, vitest.config.ts, knip.json`,
+      javascript: `Recommended JavaScript Tools (as configured):
+- ESLint (linting)
+- Vitest (testing)
+- Knip (unused code detection)
+
+Configuration: Create eslint.config.js, vitest.config.ts, knip.json`,
+    };
+    
+    return guides[language] || null;
+  }
+
+  /**
+   * Get brief tool summary for interactive mode
+   */
+  getToolSummary(language) {
+    const summaries = {
+      go: 'golangci-lint, go vet, and testify',
+      swift: 'SwiftLint, SwiftFormat, and XCTest',
+      typescript: 'ESLint, TypeScript, Vitest, and Knip',
+      javascript: 'ESLint, Vitest, and Knip',
+    };
+    return summaries[language] || 'standard tools';
   }
 
   async run() {
@@ -126,6 +236,7 @@ class RalphTaskOrchestrator {
     this.log(`Auto-fix: ${this.options.autoFix ? 'ENABLED' : 'DISABLED'}`, 'gray');
     this.log(`Max attempts: ${this.options.maxAttempts}`, 'gray');
     this.log(`Save output: ${this.options.saveOutput ? 'YES' : 'NO'}`, 'gray');
+    this.log(`Interactive mode: ${this.options.interactive ? 'ON' : 'OFF'}`, 'gray');
     if (this.options.resumeFrom) {
       this.log(`Resuming from subtask: ${this.options.resumeFrom}`, 'yellow');
     }
@@ -134,6 +245,12 @@ class RalphTaskOrchestrator {
       this.log(`Auto-start server: ${this.options.autoStart ? 'YES' : 'NO'}`, 'gray');
     }
     console.log('');
+    
+    // Initialize interactive mode if enabled
+    if (this.options.interactive) {
+      this.log('Initializing interactive mode...', 'cyan');
+      this.interactiveManager.init();
+    }
     
     // Create output directory if saving
     if (this.options.saveOutput) {
@@ -145,6 +262,20 @@ class RalphTaskOrchestrator {
         await this.storage.createTaskDirectory(task.description);
         this.log(`Output directory created`, 'green');
       }
+      
+      // Initialize error logger
+      const metricsDir = join(this.storage.getCurrentTaskDir(), 'metrics');
+      this.errorLogger = new ErrorHistoryLogger(metricsDir);
+      await this.errorLogger.load();
+      this.log(`Error history loaded`, 'gray');
+      
+      // Initialize progress generator
+      this.progressGenerator = new ProgressGenerator(this.storage);
+    }
+    
+    // Check if in edit mode
+    if (this.options.editMode) {
+      return await this.runEditMode(task);
     }
     
     // Start task
@@ -176,6 +307,11 @@ class RalphTaskOrchestrator {
           await this.saveFinalMetrics(result);
         }
         
+        // Generate progress file
+        if (this.options.saveOutput) {
+          await this.generateProgressFile(task, result);
+        }
+        
         // Print summary
         this.printSummary(result);
       }
@@ -183,6 +319,9 @@ class RalphTaskOrchestrator {
     } catch (error) {
       this.log(`✗ Task failed: ${error.message}`, 'red');
       throw error;
+    } finally {
+      // Cleanup interactive mode
+      this.interactiveManager.close();
     }
   }
 
@@ -265,6 +404,15 @@ class RalphTaskOrchestrator {
         this.tokenUsage += planResponse.tokens.total;
         this.log(`  → Planning complete (${planResponse.tokens.total} tokens)`, 'green');
         
+        // Process response for interactive questions
+        if (this.options.interactive && planResponse.content) {
+          const processed = await this.interactiveManager.processResponse(planResponse.content);
+          if (processed.hasQuestions) {
+            planResponse.content = processed.content;
+            this.log(`  → User provided clarifications (${processed.userAnswers.length} answers)`, 'green');
+          }
+        }
+        
         // Build-Verify-Fix for this subtask
         const result = await this.runBuildVerifyFixLoop(subtaskObj, i + 1);
         
@@ -335,6 +483,16 @@ class RalphTaskOrchestrator {
       isMerged: true
     });
     
+    // Generate progress file
+    if (this.options.saveOutput) {
+      await this.generateProgressFile(task, {
+        code: mergedResult.code,
+        validation: mergedResult.validation,
+        isMerged: true,
+        success: this.subtaskResults.some(r => r.success)
+      });
+    }
+    
     // Print summary
     this.printSplitTaskSummary();
   }
@@ -386,6 +544,44 @@ class RalphTaskOrchestrator {
   async runPlanningPhase(task) {
     this.log('[PLAN] Analyzing task requirements...', 'blue');
     
+    // Detect project type and language
+    const projectType = this.detectProjectType(task.description);
+    
+    // Load tool guide if language detected
+    const toolGuide = this.loadToolGuide(projectType.primaryLanguage);
+    if (toolGuide) {
+      this.log(`  → Detected ${projectType.primaryLanguage} project`, 'cyan');
+      this.log(`  → Loading tool recommendations`, 'gray');
+    }
+    
+    // Check if clarification is needed in interactive mode
+    if (this.options.interactive) {
+      const clarification = await this.interactiveManager.checkClarificationNeeded(task.description);
+      if (clarification) {
+        this.log(`  → Clarification received: ${clarification.context}`, 'cyan');
+        // Append clarification to task description for context
+        task.description += `\n\n[Additional Context: ${clarification.context}]`;
+      }
+      
+      // Ask about tools in interactive mode
+      if (projectType.primaryLanguage && toolGuide) {
+        const toolAnswer = await this.interactiveManager.askUser(
+          `I detected a ${projectType.primaryLanguage} project. Would you like me to configure ${this.getToolSummary(projectType.primaryLanguage)}?`,
+          ['Yes, configure all recommended tools', 'Let me customize', 'No tools needed']
+        );
+        
+        if (toolAnswer && !toolAnswer.includes('No')) {
+          task.description += `\n\n[Tool Configuration: ${toolAnswer}]\n${toolGuide}`;
+          this.log(`  → Tool configuration added to task`, 'green');
+        }
+      }
+    } else {
+      // Auto-append tool guide in non-interactive mode if language detected
+      if (toolGuide) {
+        task.description += `\n\n[Recommended Tools for ${projectType.primaryLanguage}]:\n${toolGuide}`;
+      }
+    }
+    
     const context = this.localContextMiddleware.injectContext();
     this.log(`  → Environment: Node ${context.nodeVersion}`, 'gray');
     this.log(`  → Working directory: ${context.cwd}`, 'gray');
@@ -399,6 +595,15 @@ class RalphTaskOrchestrator {
     
     this.tokenUsage += planResponse.tokens.total;
     this.log(`  → Planning complete (${planResponse.tokens.total} tokens)`, 'green');
+    
+    // Process response for interactive questions
+    if (this.options.interactive && planResponse.content) {
+      const processed = await this.interactiveManager.processResponse(planResponse.content);
+      if (processed.hasQuestions) {
+        planResponse.content = processed.content;
+        this.log(`  → User provided clarifications (${processed.userAnswers.length} answers)`, 'green');
+      }
+    }
     
     // Save planning data
     if (this.options.saveOutput) {
@@ -446,6 +651,15 @@ class RalphTaskOrchestrator {
       }
       
       this.tokenUsage += response.tokens.total;
+      
+      // Process response for interactive questions in planning/build phases
+      if (this.options.interactive && response.content) {
+        const processed = await this.interactiveManager.processResponse(response.content);
+        if (processed.hasQuestions) {
+          response.content = processed.content;
+          this.log(`  → User provided clarifications (${processed.userAnswers.length} answers)`, 'green');
+        }
+      }
       
       // Check if response was successful
       if (!response.success) {
@@ -694,26 +908,315 @@ class RalphTaskOrchestrator {
     });
   }
 
-  displayValidationResults(result) {
-    if (result.extractedCode.length > 0) {
-      this.log(`  → Extracted ${result.extractedCode.length} code block(s)`, 'gray');
-      result.extractedCode.forEach(block => {
+  /**
+   * Generate progress file with task learnings
+   */
+  async generateProgressFile(task, result) {
+    if (!this.progressGenerator) {
+      this.log('Progress generator not initialized, skipping...', 'gray');
+      return;
+    }
+
+    try {
+      this.log('Generating progress file...', 'cyan');
+      
+      const progressData = {
+        taskDescription: this.taskDescription,
+        taskTitle: task.title,
+        subtaskResults: this.subtaskResults,
+        conversationHistory: this.interactiveManager.getConversationHistory(),
+        tokenUsage: this.tokenUsage,
+        totalTime: Date.now() - this.startTime,
+        startTime: this.startTime,
+        logs: this.logs
+      };
+      
+      const progressPath = await this.progressGenerator.generate(progressData);
+      
+      if (progressPath) {
+        this.log(`✓ Progress file saved: ${progressPath}`, 'green');
+      }
+    } catch (error) {
+      this.log(`⚠️  Failed to generate progress file: ${error.message}`, 'yellow');
+    }
+  }
+
+  /**
+   * Validate that edited file is complete and not truncated
+   */
+  async validateFileCompleteness(filePath, originalContent) {
+    const { readFile } = await import('fs/promises');
+    const content = await readFile(filePath, 'utf8');
+    
+    const lines = content.split('\n');
+    const originalLines = originalContent.split('\n');
+    const trimmed = content.trim();
+    
+    // Check 1: File ends with expected closing tags
+    const expectedEndings = ['</html>', '</body>', '</script>', '</div>', '})', '];'];
+    const hasProperEnding = expectedEndings.some(ending => 
+      trimmed.toLowerCase().endsWith(ending.toLowerCase())
+    );
+    
+    // Check 2: Last line appears complete
+    const lastLine = lines[lines.length - 1] || '';
+    const lastLineComplete = 
+      lastLine.trim().length === 0 ||
+      lastLine.includes(';') ||
+      lastLine.includes('}') ||
+      lastLine.includes(']') ||
+      lastLine.includes(')') ||
+      lastLine.includes('</') ||
+      lastLine.includes('/>') ||
+      lastLine.startsWith('//') ||
+      lastLine.startsWith('*') ||
+      lastLine.startsWith(' *');
+    
+    // Check 3: Line count is reasonable (allow 90% of original or at least 50 lines, max 5x for large additions)
+    const minExpectedLines = Math.max(50, Math.floor(originalLines.length * 0.9));
+    const maxExpectedLines = Math.floor(originalLines.length * 5); // Allow up to 5x for large additions like pixel data
+    const hasReasonableLineCount = lines.length >= minExpectedLines && lines.length <= maxExpectedLines;
+    
+    // Check 4: No obvious truncation markers (only standalone [...] or [truncated] markers)
+    const hasTruncationMarker = /\[\.\.\.\]|\[truncated\]|\[cut off\]|\[incomplete\]/i.test(content);
+    
+    // Check 5: Missing expected endings from original
+    const missingEndings = expectedEndings.filter(ending => {
+      const hadEnding = originalContent.toLowerCase().includes(ending.toLowerCase());
+      const hasEnding = content.toLowerCase().includes(ending.toLowerCase());
+      return hadEnding && !hasEnding;
+    });
+    
+    const isComplete = hasProperEnding && 
+                       lastLineComplete && 
+                       hasReasonableLineCount && 
+                       !hasTruncationMarker &&
+                       missingEndings.length === 0;
+    
+    return {
+      isComplete,
+      lineCount: lines.length,
+      originalLineCount: originalLines.length,
+      expectedLines: originalLines.length,
+      lastLineSnippet: lastLine.substring(0, 50),
+      missingEndings,
+      checks: {
+        hasProperEnding,
+        lastLineComplete,
+        hasReasonableLineCount,
+        hasTruncationMarker
+      }
+    };
+  }
+
+  /**
+   * Run in edit mode - modify existing file instead of creating new project
+   */
+  async runEditMode(task) {
+    const filePath = this.options.editFile;
+    const maxRetries = 3;
+    let attempt = 0;
+    let success = false;
+    let lastError = null;
+    
+    if (!filePath) {
+      this.log('✗ Edit mode requires --file PATH', 'red');
+      throw new Error('No file specified for edit mode. Use --file PATH');
+    }
+    
+    this.log('\n' + '='.repeat(70), 'cyan');
+    this.log('📝 EDIT MODE - Modifying existing file', 'cyan');
+    this.log('='.repeat(70), 'cyan');
+    this.log(`File: ${filePath}`, 'cyan');
+    this.log(`Task: ${task.description}`, 'gray');
+    this.log(`Max retries: ${maxRetries}`, 'gray');
+    console.log('');
+    
+    try {
+      // Read existing file (outside retry loop)
+      const { readFile, writeFile } = await import('fs/promises');
+      const { existsSync } = await import('fs');
+      
+      if (!existsSync(filePath)) {
+        throw new Error(`File not found: ${filePath}`);
+      }
+      
+      this.log(`Reading file...`, 'gray');
+      const originalContent = await readFile(filePath, 'utf8');
+      this.log(`✓ File loaded (${originalContent.length} chars, ${originalContent.split('\n').length} lines)`, 'green');
+      
+      // Retry loop
+      while (attempt < maxRetries && !success) {
+        attempt++;
+        this.log(`\n--- Edit Attempt ${attempt}/${maxRetries} ---`, 'cyan');
+        
+        try {
+          // Build edit prompt with retry context if needed
+          let editPrompt = `You are editing an existing file. Please modify it according to the task below.`;
+          
+          if (attempt > 1 && lastError) {
+            editPrompt += `\n\n⚠️  IMPORTANT: Previous attempt failed because: ${lastError}\nPlease ensure the file is COMPLETE and not truncated. Include all closing tags and complete all statements.`;
+          }
+          
+          editPrompt += `\n\n## Task\n${task.description}\n\n## Current File Content\n\`\`\`\n${originalContent}\n\`\`\`\n\n## Instructions\n1. Modify the file to complete the task\n2. Return the COMPLETE updated file content\n3. Do not include any explanations, only the code\n4. Preserve the file structure and existing functionality unless instructed otherwise\n5. Make minimal necessary changes\n6. CRITICAL: Ensure the file ends with proper closing tags (</html>, </body>, etc.)\n7. CRITICAL: Do not truncate the file - include all content to the very end\n\n## Output\nProvide the complete updated file content in a code block:`;
+
+          // Send to GLM-5
+          this.log('Sending to GLM-5 for modification...', 'blue');
+          const response = await this.glm5Client.generateCompletion(editPrompt, { 
+            phase: 'build',
+            maxTokens: 8000
+          });
+          
+          this.tokenUsage += response.tokens.total;
+          this.log(`✓ Received modified content (${response.tokens.total} tokens)`, 'green');
+          
+          // Extract code from response
+          let modifiedContent = response.content;
+          const codeBlockMatch = modifiedContent.match(/```[\w]*\n?([\s\S]*?)```/);
+          if (codeBlockMatch) {
+            modifiedContent = codeBlockMatch[1].trim();
+          }
+          
+          // Write back to file
+          this.log('Writing changes to file...', 'blue');
+          await writeFile(filePath, modifiedContent, 'utf8');
+          this.log(`✓ File written`, 'green');
+          
+          // VALIDATE FILE COMPLETENESS
+          this.log('Validating file completeness...', 'gray');
+          const validation = await this.validateFileCompleteness(filePath, originalContent);
+          
+          if (!validation.isComplete) {
+            this.log(`⚠️  File appears incomplete:`, 'yellow');
+            this.log(`  Lines: ${validation.lineCount} (original: ${validation.originalLineCount}, expected: ${Math.max(50, Math.floor(validation.originalLineCount * 0.9))}-${Math.floor(validation.originalLineCount * 1.5)})`, 'gray');
+            this.log(`  Last line: "${validation.lastLineSnippet}..."`, 'gray');
+            if (validation.missingEndings.length > 0) {
+              this.log(`  Missing endings: ${validation.missingEndings.join(', ')}`, 'gray');
+            }
+            // Show which checks failed
+            if (!validation.checks.hasProperEnding) this.log(`  ✗ Missing proper ending tag`, 'gray');
+            if (!validation.checks.lastLineComplete) this.log(`  ✗ Last line appears truncated`, 'gray');
+            if (!validation.checks.hasReasonableLineCount) this.log(`  ✗ Line count out of expected range`, 'gray');
+            if (validation.checks.hasTruncationMarker) this.log(`  ✗ Found truncation markers in content`, 'gray');
+            
+            lastError = `File incomplete: ${validation.missingEndings.length > 0 ? 'missing ' + validation.missingEndings.join(', ') : (!validation.checks.hasProperEnding ? 'missing proper ending' : (!validation.checks.lastLineComplete ? 'last line truncated' : 'line count mismatch'))}`;
+            
+            if (attempt < maxRetries) {
+              this.log(`  → Retrying with explicit completeness instruction...`, 'cyan');
+              continue; // Retry loop
+            } else {
+              throw new Error(`File incomplete after ${maxRetries} attempts. ${lastError}`);
+            }
+          }
+          
+          this.log(`✓ File validated (${validation.lineCount} lines, complete)`, 'green');
+          success = true;
+          
+          // Save backup if output directory exists
+          if (this.options.saveOutput && this.storage && this.storage.getCurrentTaskDir()) {
+            const backupPath = `${this.storage.getCurrentTaskDir()}/edit-backup-${Date.now()}.txt`;
+            await writeFile(backupPath, `ORIGINAL:\n\n${originalContent}\n\n\nMODIFIED:\n\n${modifiedContent}`, 'utf8');
+            this.log(`✓ Backup saved: ${backupPath}`, 'gray');
+          }
+          
+        } catch (error) {
+          lastError = error.message;
+          if (attempt >= maxRetries) {
+            throw error;
+          }
+          this.log(`⚠️  Attempt ${attempt} failed: ${error.message}`, 'yellow');
+        }
+      }
+      
+      // Execute setup if requested
+      if (this.options.executeSetup) {
+        this.log('\nExecuting setup...', 'cyan');
+        try {
+          const buildDir = filePath.substring(0, filePath.lastIndexOf('/'));
+          const executor = new CommandExecutor({
+            dryRun: this.options.dryRun,
+            timeout: 120000,
+            projectSetup: true,
+            autoStart: this.options.autoStart
+          });
+          
+          const result = await executor.executeInstructions(buildDir);
+          if (result.success) {
+            this.log(`✓ Setup completed`, 'green');
+          } else {
+            this.log(`⚠️  Setup had issues`, 'yellow');
+          }
+        } catch (error) {
+          this.log(`⚠️  Setup error: ${error.message}`, 'yellow');
+        }
+      }
+      
+      // Print summary
+      console.log('\n' + '='.repeat(70));
+      console.log('📊 Edit Summary');
+      console.log('='.repeat(70));
+      console.log(`\nFile: ${filePath}`);
+      console.log(`Original: ${originalContent.length} characters`);
+      console.log(`Attempts: ${attempt}/${maxRetries}`);
+      console.log(`Token Usage: ${this.tokenUsage}`);
+      console.log(`Status: ✓ SUCCESS`);
+      console.log('\n' + '='.repeat(70));
+      
+    } catch (error) {
+      this.log(`✗ Edit failed: ${error.message}`, 'red');
+      throw error;
+    } finally {
+      this.interactiveManager.close();
+    }
+  }
+
+  async displayValidationResults(result, context = {}) {
+    // Defensive: ensure arrays exist
+    const extractedCode = result.extractedCode || [];
+    const errors = result.errors || [];
+    const warnings = result.warnings || [];
+    
+    // Debug logging
+    this.debug('Validation Result Structure', {
+      passed: result.passed,
+      errorCount: errors.length,
+      warningCount: warnings.length,
+      codeBlockCount: extractedCode.length,
+      strategies: Object.keys(result.strategies || {})
+    });
+    
+    if (extractedCode.length > 0) {
+      this.log(`  → Extracted ${extractedCode.length} code block(s)`, 'gray');
+      extractedCode.forEach(block => {
         this.log(`    - ${block.filename} (${block.lines} lines)`, 'gray');
       });
     }
     
-    if (result.errors.length > 0) {
-      this.log(`  → ${result.errors.length} error(s):`, 'red');
-      result.errors.slice(0, 5).forEach(err => {
-        this.log(`    ✗ ${err.file}:${err.line} - ${err.message.substring(0, 60)}`, 'red');
+    if (errors.length > 0) {
+      this.log(`  → ${errors.length} error(s):`, 'red');
+      errors.slice(0, 5).forEach((err, idx) => {
+        const file = err.file || 'unknown';
+        const line = err.line || '?';
+        const message = (err.message || '').substring(0, 60);
+        this.log(`    ✗ ${file}:${line} - ${message}`, 'red');
+        
+        // Log to error history
+        if (this.errorLogger) {
+          this.errorLogger.logError(err, {
+            attempt: context.attempt || this.currentAttempt,
+            phase: context.phase || 'validation',
+            strategy: context.strategy || null,
+            task: this.taskDescription
+          }).catch(() => {});
+        }
       });
-      if (result.errors.length > 5) {
-        this.log(`    ... and ${result.errors.length - 5} more`, 'gray');
+      if (errors.length > 5) {
+        this.log(`    ... and ${errors.length - 5} more`, 'gray');
       }
     }
     
-    if (result.warnings.length > 0) {
-      this.log(`  → ${result.warnings.length} warning(s)`, 'yellow');
+    if (warnings.length > 0) {
+      this.log(`  → ${warnings.length} warning(s)`, 'yellow');
     }
   }
 
@@ -867,8 +1370,13 @@ Output your code with clear file names in comments, e.g.:
   }
 
   buildFixPrompt(task, code, validation) {
-    const errors = validation.errors.map(e => 
+    // Defensive: ensure validation.errors exists and is an array
+    const errors = (validation?.errors || []).map(e => 
       `- ${e.file}:${e.line}: ${e.message}`
+    ).join('\n');
+    
+    const warnings = (validation?.warnings || []).map(w => 
+      `- ${w.file || 'general'}: ${w.message}`
     ).join('\n');
     
     return `The following code has validation errors:
@@ -880,7 +1388,9 @@ ${task.description}
 ${code}
 
 ## Errors
-${errors}
+${errors || 'No specific errors provided'}
+
+${warnings ? `## Warnings\n${warnings}\n` : ''}
 
 Please fix ALL errors and provide the corrected complete code.`;
   }
@@ -905,6 +1415,7 @@ Please fix ALL errors and provide the corrected complete code.`;
       console.log('  → build/implementation.md');
       console.log('  → build/code/ (extracted files)');
       console.log('  → metrics/execution.log');
+      console.log('  → PROGRESS.md (reusable skill documentation)');
     }
     
     console.log('\n' + '='.repeat(70));
@@ -935,6 +1446,7 @@ Please fix ALL errors and provide the corrected complete code.`;
       console.log('  → build/merged/ (combined implementation)');
       console.log('  → build/code/ (individual subtask files)');
       console.log('  → metrics/execution.log');
+      console.log('  → PROGRESS.md (reusable skill documentation)');
     }
     
     console.log('\n' + '='.repeat(70));
@@ -958,6 +1470,9 @@ const { values, positionals } = parseArgs({
     'no-start': { type: 'boolean', default: false },
     'resume-from': { type: 'string' },
     'resume-dir': { type: 'string' },
+    'verbose': { type: 'boolean', default: false },
+    'edit': { type: 'boolean', default: false },
+    'file': { type: 'string' },
     'help': { type: 'boolean', short: 'h' }
   },
   strict: true,
@@ -976,7 +1491,10 @@ const options = {
   dryRun: values['dry-run'],
   autoStart: values['no-start'] ? false : true,
   resumeFrom: values['resume-from'],
-  resumeDir: values['resume-dir']
+  resumeDir: values['resume-dir'],
+  verbose: values['verbose'],
+  editMode: values['edit'],
+  editFile: values['file']
 };
 
 // Show help
@@ -990,16 +1508,19 @@ Options:
   --auto-fix              Enable auto-fix (default: true)
   --no-auto-fix           Disable auto-fix
   --max-attempts N        Max validation attempts (default: 3)
-  --max-tokens N          Max token budget (default: 10000)
+  --max-tokens N          Max token budget (default: 20000)
   --save                  Save output to files (default: true)
   --no-save               Don't save output
   --interactive           Interactive mode
+  --verbose               Enable verbose/debug logging
   --output-dir PATH       Output directory (default: outputs)
   --execute               Execute setup instructions from README
   --dry-run               Show commands without executing (with --execute)
   --no-start              Don't auto-start dev server (with --execute)
   --resume-from N         Resume from subtask N (requires --resume-dir)
   --resume-dir PATH       Path to previous output directory to resume from
+  --edit                  Edit mode - modify existing file instead of creating new project
+  --file PATH             Path to file to edit (required with --edit)
   -h, --help              Show this help
 
 Features:
@@ -1008,13 +1529,18 @@ Features:
   ✓ Auto-fix loop - Automatically fixes validation errors
   ✓ Context management - Manages token budget and context window
   ✓ Resume capability - Continue from failed subtasks
+  ✓ Interactive mode - Two-way conversation with the agent
+  ✓ Progress tracking - Auto-generates reusable skill documentation
 
 Examples:
   # Basic usage
   node ralph-task.js "Create a React component"
   node ralph-task.js "Build API endpoint" --max-attempts 5
   node ralph-task.js "Fix bug" --no-auto-fix
-  node ralph-task.js "Refactor code" --interactive
+  
+  # Interactive mode (agent asks clarifying questions)
+  node ralph-task.js "Create a todo app" --interactive
+  # The agent will ask about tech stack, features, etc.
   
   # Auto-setup (run the generated project)
   node ralph-task.js "Create app" --execute          # Full auto-setup + dev server
@@ -1025,6 +1551,10 @@ Examples:
   node ralph-task.js "Create a Three.js planet app" \\
     --resume-from 2 \\
     --resume-dir outputs/2026-02-23T10-59-41_create-a-threejs-and-react-animation-of-a-planet-w
+  
+  # Edit existing file
+  node ralph-task.js "Update function to use async/await" --edit --file src/api.js
+  node ralph-task.js "Fix bug in component" --edit --file components/Button.tsx --execute
 
 Task Splitting:
   Complex tasks are automatically split into smaller subtasks to avoid
@@ -1048,6 +1578,13 @@ if (options.resumeFrom && !options.resumeDir) {
 if (options.resumeDir && !options.resumeFrom) {
   console.log('\n⚠️  Warning: --resume-dir specified without --resume-from');
   console.log('   Will check for existing state and resume from last completed subtask.');
+}
+
+// Validate edit mode options
+if (options.editMode && !options.editFile) {
+  console.error('\n✗ Error: --edit requires --file PATH');
+  console.error('   Usage: node ralph-task.js "task" --edit --file /path/to/file');
+  process.exit(1);
 }
 
 const taskDescription = positionals.join(' ');
