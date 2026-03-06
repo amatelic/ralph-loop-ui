@@ -28,11 +28,16 @@
             font-size: 14px;
             pointer-events: none;
             opacity: 0;
-            transition: opacity 0.3s ease;
+            transform: scale(0.8);
+            transform-origin: bottom center;
+            transition: opacity 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
             z-index: 1000;
             box-shadow: 0 4px 20px rgba(249, 115, 22, 0.3);
         }
-        .marker-popup.visible { opacity: 1; }
+        .marker-popup.visible { 
+            opacity: 1; 
+            transform: scale(1);
+        }
         .marker-popup::before {
             content: '';
             position: absolute;
@@ -118,67 +123,190 @@
         const globeGroup = new THREE.Group();
         scene.add(globeGroup);
 
-        // Create pixelated earth texture with continent shapes
+        // Create pixelated earth texture with polygon-based continent generation
         function createEarthTexture() {
             const canvas = document.createElement('canvas');
-            canvas.width = 256;
-            canvas.height = 128;
+            canvas.width = 512;
+            canvas.height = 256;
             const ctx = canvas.getContext('2d');
             
-            // Disable smoothing for pixelated look
-            ctx.imageSmoothingEnabled = false;
-
-            // Fill with dark gray (ocean)
-            ctx.fillStyle = '#1a1a1a';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            // Create image data for direct pixel manipulation
+            const imageData = ctx.createImageData(512, 256);
+            const data = imageData.data;
             
-            // Set colors
-            const continentColor = '#888888';
-            const borderColor = '#000000';
+            // Ocean color #1a1a1a
+            const oceanR = 26, oceanG = 26, oceanB = 26;
             
-            // North America
-            ctx.fillStyle = borderColor;
-            ctx.fillRect(8, 16, 64, 40);
-            ctx.fillStyle = continentColor;
-            ctx.fillRect(16, 24, 48, 24);
+            // Land color palettes (darker to lighter)
+            const landPalettes = {
+                northAmerica: [[102, 102, 102], [119, 119, 119], [136, 136, 136], [153, 153, 153]],
+                southAmerica: [[104, 104, 104], [121, 121, 121], [138, 138, 138], [151, 151, 151]],
+                europe:       [[106, 106, 106], [123, 123, 123], [140, 140, 140], [155, 155, 155]],
+                africa:       [[100, 100, 100], [117, 117, 117], [134, 134, 134], [151, 151, 151]],
+                asia:         [[103, 103, 103], [120, 120, 120], [137, 137, 137], [154, 154, 154]],
+                australia:    [[105, 105, 105], [122, 122, 122], [139, 139, 139], [156, 156, 156]],
+                antarctica:   [[154, 154, 154], [149, 149, 149], [144, 144, 144], [160, 160, 160]]
+            };
             
-            // South America
-            ctx.fillStyle = borderColor;
-            ctx.fillRect(40, 72, 48, 40);
-            ctx.fillStyle = continentColor;
-            ctx.fillRect(48, 80, 32, 24);
+            // Fill with ocean
+            for (let i = 0; i < data.length; i += 4) {
+                data[i] = oceanR; data[i + 1] = oceanG; data[i + 2] = oceanB; data[i + 3] = 255;
+            }
             
-            // Europe
-            ctx.fillStyle = borderColor;
-            ctx.fillRect(120, 24, 32, 32);
-            ctx.fillStyle = continentColor;
-            ctx.fillRect(128, 32, 16, 16);
+            // Set pixel helper with grid spacing for margin effect
+            const gridSize = 3; // 3x3 pixels with 2 pixel margin for smaller appearance
+            function setPixel(x, y, r, g, b) {
+                x = ((x % 512) + 512) % 512;
+                if (y >= 0 && y < 256) {
+                    const idx = (y * 512 + x) * 4;
+                    data[idx] = r; data[idx + 1] = g; data[idx + 2] = b; data[idx + 3] = 255;
+                }
+            }
             
-            // Africa
-            ctx.fillStyle = borderColor;
-            ctx.fillRect(120, 56, 48, 48);
-            ctx.fillStyle = continentColor;
-            ctx.fillRect(128, 64, 32, 32);
+            // Point in polygon check with horizontal wrapping for globe continuity
+            function pointInPolygon(x, y, polygon) {
+                // Check normal position
+                if (checkPointInPolygon(x, y, polygon)) return true;
+                // Check wrapped position for continuity across edges
+                if (x < 100 && checkPointInPolygon(x + 512, y, polygon)) return true;
+                if (x > 412 && checkPointInPolygon(x - 512, y, polygon)) return true;
+                return false;
+            }
             
-            // Asia
-            ctx.fillStyle = borderColor;
-            ctx.fillRect(152, 16, 88, 48);
-            ctx.fillStyle = continentColor;
-            ctx.fillRect(160, 24, 72, 32);
+            function checkPointInPolygon(x, y, polygon) {
+                let inside = false;
+                for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+                    const xi = polygon[i][0], yi = polygon[i][1];
+                    const xj = polygon[j][0], yj = polygon[j][1];
+                    if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) {
+                        inside = !inside;
+                    }
+                }
+                return inside;
+            }
             
-            // Australia
-            ctx.fillStyle = borderColor;
-            ctx.fillRect(208, 80, 32, 32);
-            ctx.fillStyle = continentColor;
-            ctx.fillRect(216, 88, 16, 16);
+            // Distance calculation
+            function distance(x1, y1, x2, y2) {
+                return Math.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2);
+            }
             
-            // Antarctica (bottom strip)
-            ctx.fillStyle = borderColor;
-            ctx.fillRect(64, 112, 128, 8);
-            ctx.fillStyle = '#666666';
-            ctx.fillRect(72, 112, 112, 8);
+            // Get bounding box
+            function getBounds(polygon) {
+                let minX = 512, maxX = 0, minY = 256, maxY = 0;
+                for (const [x, y] of polygon) {
+                    minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+                    minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+                }
+                return { minX, maxX, minY, maxY, centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2 };
+            }
             
-            // Create texture with pixelated look
+            // Select color based on distance from center
+            function selectColor(palette, x, y, centerX, centerY, maxDist) {
+                const dist = distance(x, y, centerX, centerY);
+                let colorIdx;
+                if (dist < maxDist * 0.3) {
+                    colorIdx = Math.floor(Math.random() * 2);
+                } else if (dist < maxDist * 0.7) {
+                    colorIdx = 1 + Math.floor(Math.random() * 2);
+                } else {
+                    colorIdx = 2 + Math.floor(Math.random() * 2);
+                }
+                colorIdx = Math.min(colorIdx, palette.length - 1);
+                return palette[colorIdx];
+            }
+            
+            // Continent definitions with Mercator-accurate polygons (scaled for 512x256)
+            // Coordinates represent realistic continent shapes on a cylindrical projection
+            const continents = [
+                {
+                    name: 'northAmerica',
+                    // Realistic shape: Alaska, Canada, US, Mexico with proper proportions
+                    polygon: [[20, 35], [35, 28], [55, 25], [80, 28], [105, 35], [115, 48], [110, 65], [95, 78], [75, 82], [55, 78], [40, 68], [25, 55], [15, 45]],
+                    targetPixels: 500
+                },
+                {
+                    name: 'southAmerica',
+                    // Tapering shape with Andes on west coast, wider at top
+                    polygon: [[90, 90], [110, 88], [125, 95], [132, 115], [130, 140], [122, 165], [110, 185], [98, 188], [90, 175], [85, 150], [86, 120], [88, 100]],
+                    targetPixels: 400
+                },
+                {
+                    name: 'europe',
+                    // Compact with Scandinavian peninsula, Mediterranean south
+                    polygon: [[215, 38], [235, 35], [255, 38], [270, 48], [275, 62], [268, 72], [252, 76], [235, 74], [222, 68], [215, 55], [212, 45]],
+                    targetPixels: 300
+                },
+                {
+                    name: 'africa',
+                    // Distinctive shape: wide north, narrow waist, wide south
+                    polygon: [[230, 80], [255, 76], [285, 82], [298, 105], [295, 135], [285, 170], [265, 195], [245, 198], [230, 185], [222, 155], [220, 120], [225, 92]],
+                    targetPixels: 450
+                },
+                {
+                    name: 'asia',
+                    // Largest continent: extends from Europe to Pacific, Siberia to India
+                    polygon: [[275, 40], [310, 32], [360, 35], [410, 45], [450, 55], [465, 75], [460, 100], [440, 125], [400, 138], [355, 142], [315, 135], [285, 115], [275, 85], [272, 60]],
+                    targetPixels: 600
+                },
+                {
+                    name: 'australia',
+                    // Compact island continent
+                    polygon: [[395, 155], [420, 152], [442, 158], [450, 175], [445, 195], [425, 202], [400, 198], [388, 185], [390, 168]],
+                    targetPixels: 200
+                },
+                {
+                    name: 'antarctica',
+                    // Wraps entire bottom as ice cap
+                    polygon: [[30, 220], [100, 215], [200, 212], [300, 212], [400, 215], [480, 220], [485, 245], [400, 252], [256, 254], [100, 252], [25, 245]],
+                    targetPixels: 400
+                }
+            ];
+            
+            // Generate pixels for each continent with grid spacing
+            continents.forEach(continent => {
+                const palette = landPalettes[continent.name];
+                const bounds = getBounds(continent.polygon);
+                const maxDist = distance(bounds.minX, bounds.minY, bounds.maxX, bounds.maxY) / 2;
+                let pixelsPlaced = 0;
+                const maxAttempts = continent.targetPixels * 4;
+                
+                for (let attempt = 0; attempt < maxAttempts && pixelsPlaced < continent.targetPixels; attempt++) {
+                    // Generate random grid position (multiples of gridSize)
+                    const gx = Math.floor((bounds.minX + Math.random() * (bounds.maxX - bounds.minX)) / gridSize);
+                    const gy = Math.floor((bounds.minY + Math.random() * (bounds.maxY - bounds.minY)) / gridSize);
+                    const x = gx * gridSize;
+                    const y = gy * gridSize;
+                    
+                    if (pointInPolygon(x, y, continent.polygon)) {
+                        const dist = distance(x, y, bounds.centerX, bounds.centerY);
+                        const probability = 1.0 - (dist / maxDist) * 0.5;
+                        
+                        if (Math.random() < probability) {
+                            const idx = (y * 512 + x) * 4;
+                            if (data[idx] === oceanR && data[idx + 1] === oceanG && data[idx + 2] === oceanB) {
+                                const color = selectColor(palette, x, y, bounds.centerX, bounds.centerY, maxDist);
+                                // Draw 1x1 pixel at grid position
+                                setPixel(x, y, color[0], color[1], color[2]);
+                                pixelsPlaced++;
+                                
+                                // Add neighbor for clustering
+                                if (Math.random() < 0.3) {
+                                    const neighbors = [[x+3, y], [x-3, y], [x, y+3], [x, y-3]];
+                                    const [nx, ny] = neighbors[Math.floor(Math.random() * neighbors.length)];
+                                    const nIdx = (ny * 512 + nx) * 4;
+                                    if (ny >= 0 && ny < 256 && data[nIdx] === oceanR && data[nIdx + 1] === oceanG && data[nIdx + 2] === oceanB) {
+                                        const nColor = selectColor(palette, nx, ny, bounds.centerX, bounds.centerY, maxDist);
+                                        setPixel(nx, ny, nColor[0], nColor[1], nColor[2]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            
+            ctx.putImageData(imageData, 0, 0);
+            
             const texture = new THREE.CanvasTexture(canvas);
             texture.magFilter = THREE.NearestFilter;
             texture.minFilter = THREE.NearestFilter;
@@ -312,8 +440,22 @@
             mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
 
             if (hoveredMarker) {
-                popup.style.left = event.clientX + 'px';
-                popup.style.top = (event.clientY - 60) + 'px';
+                // Project 3D marker position to 2D screen space
+                const screenPos = hoveredMarker.position.clone();
+                screenPos.project(camera);
+                
+                // Convert NDC to pixel coordinates
+                const x = (screenPos.x * 0.5 + 0.5) * window.innerWidth;
+                const y = (-screenPos.y * 0.5 + 0.5) * window.innerHeight;
+                
+                // Get popup dimensions for centering
+                const popupRect = popup.getBoundingClientRect();
+                const popupWidth = popupRect.width || 150; // fallback
+                const popupHeight = popupRect.height || 60; // fallback
+                
+                // Center horizontally, position above marker
+                popup.style.left = (x - popupWidth / 2) + 'px';
+                popup.style.top = (y - popupHeight - 20) + 'px';
             }
         }
 
